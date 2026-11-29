@@ -451,7 +451,11 @@
           <label class="block text-xs font-semibold text-slate-600 mb-1">ที่อยู่ร้านค้า / เบอร์โทร</label>
           <input type="text" id="settingShopAddress" class="w-full px-3 py-2 text-sm border rounded-xl border-slate-300">
         </div>
-        <button type="button" onclick="saveShopSettings()" class="w-full px-4 py-2 text-xs font-bold rounded-xl bg-emerald-600 text-white">บันทึกข้อมูลร้าน</button>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" onclick="saveShopSettings()" class="px-3 py-2 text-xs font-bold rounded-xl bg-emerald-600 text-white">บันทึกข้อมูลร้าน</button>
+          <button type="button" onclick="pullShopSettingsFromCloud()" class="px-3 py-2 text-xs font-semibold rounded-xl bg-blue-50 text-blue-700 border border-blue-200"><i class="fa-solid fa-cloud-arrow-down"></i> ดึงจากคลาวด์</button>
+        </div>
+        <p id="shopSyncNote" class="text-[11px] text-slate-500"></p>
       </div>
 
       <div class="border-t pt-3 space-y-2">
@@ -995,6 +999,7 @@
         actBox.classList.remove('hidden');
         actBox.classList.add('grid');
       }
+      if (typeof updateShopSyncNote === 'function') updateShopSyncNote();
     }
 
     window.addEventListener('online', function() { if (cloudUser) syncAll(); });
@@ -1933,23 +1938,22 @@
 
       await ensurePhotos(contract);
 
-      // แสดงหน้าเอกสารใน viewport จริง (iOS Safari ไม่วาด element ที่อยู่นอกจอ -9999px)
+      // วางแผ่น A4 ไว้ที่ (0,0) ด้านหลังฉากโหลด (iOS Safari วาดครบไม่ขาว และหน้าจอมือถือไม่เพี้ยน/ไม่ล้น)
       const overlay = document.createElement('div');
-      overlay.className = 'no-print fixed inset-0 bg-slate-900/90 z-[70] flex flex-col items-center overflow-y-auto p-3';
+      overlay.className = 'no-print fixed inset-0 z-[70] overflow-hidden';
       overlay.innerHTML =
-        '<div id="pdfOverlayBar" class="w-full max-w-[720px] bg-white rounded-2xl p-3 mb-3 shadow-xl flex flex-wrap items-center justify-between gap-2 sticky top-0 z-10">' +
-          '<div class="text-xs font-bold text-slate-700 flex items-center gap-2">' +
-            '<i id="pdfOverlaySpin" class="fa-solid fa-spinner fa-spin text-blue-600"></i>' +
-            '<span id="pdfOverlayStatus">กำลังสร้างไฟล์ PDF...</span>' +
-          '</div>' +
-          '<div id="pdfOverlayActions" class="hidden flex flex-wrap items-center gap-2">' +
-            '<button type="button" id="pdfShareNowBtn" class="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold flex items-center gap-1.5 shadow"><i class="fa-solid fa-share-nodes"></i> แชร์ / ส่ง LINE</button>' +
-            '<button type="button" id="pdfOpenNowBtn" class="px-3.5 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5"><i class="fa-solid fa-file-pdf"></i> เปิด PDF</button>' +
-            '<button type="button" id="pdfCloseOverlayBtn" class="px-3 py-2.5 rounded-xl bg-slate-200 text-slate-700 text-xs font-semibold">ปิด</button>' +
-          '</div>' +
-        '</div>' +
-        '<div id="pdfCaptureSheet" class="bg-white text-black font-contract rounded-lg shadow-2xl" style="width:720px;max-width:100%;padding:18px 22px;">' +
+        '<div id="pdfCaptureSheet" class="bg-white text-black font-contract" style="position:absolute;top:0;left:0;width:720px;padding:18px 22px;z-index:0;pointer-events:none;">' +
           buildContractPrintHtml(contract) +
+        '</div>' +
+        '<div class="fixed inset-0 bg-slate-900/75 backdrop-blur-sm z-10 flex items-center justify-center p-4">' +
+          '<div class="bg-white rounded-2xl max-w-xs w-full p-5 text-center space-y-3 shadow-2xl">' +
+            '<div id="pdfOverlaySpin" class="text-3xl text-blue-600"><i class="fa-solid fa-spinner fa-spin"></i></div>' +
+            '<p id="pdfOverlayStatus" class="text-sm font-bold text-slate-800">กำลังสร้างไฟล์ PDF...</p>' +
+            '<div id="pdfOverlayActions" class="hidden space-y-2 pt-1">' +
+              '<button type="button" id="pdfShareNowBtn" class="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-lg"><i class="fa-solid fa-share-nodes"></i> แชร์ / ส่ง LINE (PDF)</button>' +
+              '<button type="button" id="pdfCloseOverlayBtn" class="w-full py-2.5 rounded-xl bg-slate-100 text-slate-600 text-xs font-semibold">ปิด</button>' +
+            '</div>' +
+          '</div>' +
         '</div>';
       document.body.appendChild(overlay);
 
@@ -1961,9 +1965,6 @@
       try {
         const sheet = document.getElementById('pdfCaptureSheet');
         await waitForImagesIn(sheet);
-        // บังคับกว้าง 720px ชั่วคราวตอนจับภาพเพื่อให้สัดส่วน A4 ตรงไม่บีบหน้าจอมือถือ
-        sheet.style.maxWidth = 'none';
-        sheet.style.width = '720px';
 
         const filename = 'สัญญา_' + (contract.contractNo || 'AGR') + '.pdf';
         const opt = {
@@ -1974,59 +1975,50 @@
           jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
         };
         const pdfBlob = await html2pdf().set(opt).from(sheet).outputPdf('blob');
-        sheet.style.maxWidth = '100%';
         const pdfFile = new File([pdfBlob], filename, { type: 'application/pdf' });
-        const pdfUrl = URL.createObjectURL(pdfBlob);
+        const canShareFiles = !!(navigator.canShare && navigator.canShare({ files: [pdfFile] }));
 
-        document.getElementById('pdfOverlaySpin').className = 'fa-solid fa-circle-check text-emerald-600';
-        document.getElementById('pdfOverlayStatus').innerText = 'สร้าง PDF เสร็จแล้ว — กดปุ่มเพื่อแชร์หรือเปิดไฟล์';
-        document.getElementById('pdfOverlayActions').classList.remove('hidden');
-
-        document.getElementById('pdfCloseOverlayBtn').onclick = function() {
-          URL.revokeObjectURL(pdfUrl);
-          closeOverlay();
-        };
-        document.getElementById('pdfOpenNowBtn').onclick = function() {
-          window.open(pdfUrl, '_blank') || downloadFile(filename, pdfBlob, 'application/pdf');
-        };
-        document.getElementById('pdfShareNowBtn').onclick = async function() {
-          if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
+        const doShare = async function() {
+          if (canShareFiles) {
             try {
               await navigator.share({
                 title: 'สัญญาซื้อขายเชื่อปุ๋ย ' + contract.contractNo,
                 text: 'สัญญาของคุณ ' + (contract.customer.name || '') + ' ยอดรวม ฿' + money(contract.grandTotal),
                 files: [pdfFile]
               });
+              closeOverlay();
               showToast('แชร์ไฟล์ PDF เรียบร้อย');
-            } catch (shareErr) {
-              if (shareErr && shareErr.name !== 'AbortError') {
-                downloadFile(filename, pdfBlob, 'application/pdf');
-                showToast('ดาวน์โหลดไฟล์ PDF แล้ว');
+              return true;
+            } catch (err) {
+              if (err && err.name === 'AbortError') {
+                closeOverlay();
+                return true;
               }
+              return false;
             }
           } else {
             downloadFile(filename, pdfBlob, 'application/pdf');
+            closeOverlay();
             showToast('ดาวน์โหลดไฟล์ PDF เรียบร้อย');
+            return true;
           }
         };
 
-        // พยายามเปิด Share Sheet อัตโนมัติทันที (ถ้า iOS บล็อกเพราะ async ให้ผู้ใช้กดปุ่ม "แชร์ / ส่ง LINE" ด้านบนได้ทันที)
-        if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
-          try {
-            await navigator.share({
-              title: 'สัญญาซื้อขายเชื่อปุ๋ย ' + contract.contractNo,
-              text: 'สัญญาของคุณ ' + (contract.customer.name || '') + ' ยอดรวม ฿' + money(contract.grandTotal),
-              files: [pdfFile]
-            });
-            URL.revokeObjectURL(pdfUrl);
-            closeOverlay();
-            showToast('แชร์ไฟล์ PDF เรียบร้อย');
-          } catch (autoErr) {
-            if (autoErr && autoErr.name === 'AbortError') {
-              URL.revokeObjectURL(pdfUrl);
+        // ลองเปิดแชร์ทันที ถ้า iOS บล็อกเพราะ async ให้โชว์ปุ่มกดแชร์ 1 ปุ่มตรงกลางจอ
+        const autoDone = await doShare();
+        if (!autoDone) {
+          document.getElementById('pdfOverlaySpin').innerHTML = '<i class="fa-solid fa-file-pdf text-emerald-600"></i>';
+          document.getElementById('pdfOverlayStatus').innerText = 'ไฟล์ PDF พร้อมส่งแล้ว';
+          document.getElementById('pdfOverlayActions').classList.remove('hidden');
+          document.getElementById('pdfShareNowBtn').onclick = async function() {
+            const ok = await doShare();
+            if (!ok) {
+              downloadFile(filename, pdfBlob, 'application/pdf');
               closeOverlay();
+              showToast('ดาวน์โหลดไฟล์ PDF แล้ว');
             }
-          }
+          };
+          document.getElementById('pdfCloseOverlayBtn').onclick = closeOverlay;
         }
       } catch (e) {
         console.error(e);
@@ -2491,7 +2483,8 @@
         if (saved) {
           shopSettings = Object.assign(shopSettings, JSON.parse(saved));
           if (!shopSettings.updatedAt) {
-            shopSettings.updatedAt = new Date().toISOString();
+            // ข้อมูลเดิมก่อนอัปเดต ให้เวลาเก่าสุดเพื่อไม่ให้ไปทับค่าที่ซิงค์ไว้บนคลาวด์
+            shopSettings.updatedAt = '1970-01-01T00:00:00.001Z';
             localStorage.setItem(SETTINGS_KEY, JSON.stringify(shopSettings));
           }
         }
@@ -2499,10 +2492,51 @@
       document.getElementById('shopNameDisplay').innerText = shopSettings.name;
     }
 
+    function updateShopSyncNote() {
+      const note = document.getElementById('shopSyncNote');
+      if (!note) return;
+      if (!cloudUser) {
+        note.className = 'text-[11px] text-amber-600';
+        note.innerText = '⚠ ยังไม่ได้ล็อกอินคลาวด์ด้านล่าง จึงยังไม่ดึง/ซิงค์ชื่อร้านข้ามเครื่อง';
+      } else {
+        note.className = 'text-[11px] text-emerald-700';
+        note.innerText = '✓ เชื่อมต่อคลาวด์แล้ว (กดบันทึกเพื่ออัปเดตทุกเครื่อง)';
+      }
+    }
+
+    async function pullShopSettingsFromCloud() {
+      if (!fsdb || !cloudUser) {
+        showToast('กรุณาเข้าสู่ระบบคลาวด์ด้านล่างก่อน', 'warning');
+        return;
+      }
+      try {
+        const snap = await fsdb.collection('contracts').doc('__shop_settings__').get();
+        if (snap.exists) {
+          const cd = snap.data();
+          shopSettings.name = cd.name || shopSettings.name;
+          shopSettings.address = cd.address != null ? cd.address : shopSettings.address;
+          shopSettings.updatedAt = cd.updatedAt || new Date().toISOString();
+          applyShopSettingsUI();
+          showToast('ดึงข้อมูลร้านจากคลาวด์แล้ว');
+        } else if (contracts.length > 0 && contracts[0].shop && contracts[0].shop.name) {
+          shopSettings.name = contracts[0].shop.name;
+          shopSettings.address = contracts[0].shop.address != null ? contracts[0].shop.address : shopSettings.address;
+          shopSettings.updatedAt = contracts[0].updatedAt || contracts[0].createdAt || new Date().toISOString();
+          applyShopSettingsUI();
+          showToast('ดึงข้อมูลร้านจากสัญญาล่าสุดแล้ว');
+        } else {
+          showToast('ยังไม่มีข้อมูลร้านบนคลาวด์ กรุณากด "บันทึกข้อมูลร้าน" จากเครื่องหลักก่อน', 'warning');
+        }
+      } catch (e) {
+        showToast('ดึงข้อมูลร้านไม่สำเร็จ: ' + cloudErrText(e), 'error');
+      }
+    }
+
     function openSettings() {
       document.getElementById('settingShopName').value = shopSettings.name;
       document.getElementById('settingShopAddress').value = shopSettings.address;
       updateSettingsCloudUI();
+      updateShopSyncNote();
       document.getElementById('settingsModal').classList.remove('hidden');
     }
 
