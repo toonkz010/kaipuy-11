@@ -10,9 +10,9 @@
   <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700&family=Sarabun:wght@300;400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
-  <!-- OCR (ทำงานในเครื่อง ไม่ส่งรูปบัตรไปที่ไหน) -->
+  <!-- OCR Engine ในเครื่อง (WebAssembly) -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-  <!-- Firebase (ฐานข้อมูลฟรี: Spark plan) -->
+  <!-- Firebase Libraries -->
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
@@ -32,11 +32,29 @@
 
   <style>
     @media print {
-      body * { visibility: hidden !important; }
-      #printArea, #printArea * { visibility: visible !important; }
+      html, body {
+        background: #ffffff !important;
+        color: #000000 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        height: auto !important;
+        overflow: visible !important;
+      }
+      body > :not(#printArea) {
+        display: none !important;
+      }
       #printArea {
-        position: absolute; left: 0; top: 0; width: 100%;
-        margin: 0; padding: 10mm 15mm; background: white; color: black;
+        display: block !important;
+        visibility: visible !important;
+        position: static !important;
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 6mm 10mm !important;
+        background: #ffffff !important;
+        color: #000000 !important;
+      }
+      #printArea * {
+        visibility: visible !important;
       }
       .no-print { display: none !important; }
       @page { size: A4 portrait; margin: 8mm; }
@@ -79,7 +97,7 @@
 
   <main class="max-w-xl mx-auto p-4 space-y-4">
 
-    <!-- TAB 1: แบบฟอร์มทำสัญญา -->
+    <!-- TAB 1: ฟอร์มทำสัญญา -->
     <div id="tabForm" class="space-y-4">
       <!-- 1. ข้อมูลลูกค้า -->
       <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
@@ -162,17 +180,17 @@
         </div>
 
         <div id="ocrPanel" class="hidden space-y-2 pt-1">
-          <button type="button" id="ocrBtn" onclick="runCardOcr()"
+          <button type="button" id="ocrBtn" onclick="runSmartCardOcr()"
             class="w-full py-2.5 bg-blue-600 hover:bg-blue-700 active:scale-[0.99] disabled:opacity-60 text-white font-bold rounded-xl shadow flex items-center justify-center gap-2 text-sm">
             <i class="fa-solid fa-wand-magic-sparkles"></i>
-            <span>อ่านข้อมูลจากบัตร (OCR) แล้วกรอกให้อัตโนมัติ</span>
+            <span>สแกนบัตรอัตโนมัติ (ระบบแยกโซนในเครื่อง)</span>
           </button>
           <div id="ocrProgressWrap" class="hidden">
-            <div id="ocrStatus" class="text-[11px] text-slate-600 mb-1">กำลังเตรียม...</div>
+            <div id="ocrStatus" class="text-[11px] text-slate-600 mb-1">กำลังเตรียมระบบ...</div>
             <div class="h-2 bg-slate-200 rounded-full overflow-hidden"><div id="ocrBar" class="h-2 bg-blue-500 rounded-full" style="width:0%"></div></div>
           </div>
           <p id="ocrResultMsg" class="text-[11px] leading-relaxed"></p>
-          <p class="text-[10px] text-slate-400">เคล็ดลับ: วางบัตรบนพื้นเรียบ แสงสว่างไม่สะท้อน ถ่ายให้เห็นบัตรเต็มและตรง ช่องที่ขึ้นสีเหลืองคือค่าที่ OCR อ่านมา ให้ตรวจทานก่อนบันทึก</p>
+          <p class="text-[10px] text-slate-400">คำแนะนำ: วางบัตรแนวนอนให้เต็มกรอบ แสงสว่างพอดี ไม่มีเงาสะท้อน</p>
         </div>
       </div>
 
@@ -487,7 +505,7 @@
     let contracts = [];
     let cardPhotoBase64 = null;
     let pickupPhotoBase64 = null;
-    let cardOcrCanvas = null;
+    let loadedCardImgElement = null; // เก็บออบเจกต์ Image ต้นฉบับสำหรับแยกโซน
 
     const COMMON_FORMULAS = [
       "15-15-15 (เสมอ)", "46-0-0 (ยูเรีย)", "16-20-0 (นาดำ/นาหว่าน)",
@@ -526,119 +544,6 @@
     function formatCid(v) {
       const d = String(v || '').replace(/\D/g, '').slice(0, 13);
       return [d.slice(0, 1), d.slice(1, 5), d.slice(5, 10), d.slice(10, 12), d.slice(12, 13)].filter(Boolean).join('-');
-    }
-
-    function findCitizenId(raw) {
-      const lines = raw.split(/\r?\n/);
-      const cands = [];
-      lines.forEach(function(l) {
-        const d = l.replace(/\D/g, '');
-        for (let i = 0; i + 13 <= d.length; i++) cands.push(d.substr(i, 13));
-      });
-      const valid = cands.find(isValidCid);
-      if (valid) return { id: valid, valid: true };
-      const whole = raw.replace(/\D/g, '');
-      for (let i = 0; i + 13 <= whole.length; i++) {
-        const c = whole.substr(i, 13);
-        if (isValidCid(c)) return { id: c, valid: true };
-      }
-      const line13 = lines.map(function(l) { return l.replace(/\D/g, ''); }).find(function(d) { return d.length === 13; });
-      if (line13) return { id: line13, valid: false };
-      return null;
-    }
-
-    function preprocessForOcr(img) {
-      const maxDim = 1800;
-      let w = img.width, h = img.height;
-      const scale = Math.min(1, maxDim / Math.max(w, h));
-      w = Math.round(w * scale); h = Math.round(h * scale);
-
-      const canvas = document.createElement('canvas');
-      canvas.width = w; canvas.height = h;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      ctx.filter = 'contrast(140%) brightness(105%)';
-      ctx.drawImage(img, 0, 0, w, h);
-
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const d = imgData.data;
-      const gray = new Uint8ClampedArray(w * h);
-      for (let i = 0, j = 0; i < d.length; i += 4, j++) {
-        gray[j] = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) | 0;
-      }
-
-      const hist = new Int32Array(256);
-      for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
-
-      const total = w * h;
-      let sum = 0;
-      for (let t = 0; t < 256; t++) sum += t * hist[t];
-
-      let sumB = 0, wB = 0, wF = 0, varMax = 0, threshold = 128;
-      for (let t = 0; t < 256; t++) {
-        wB += hist[t];
-        if (wB === 0) continue;
-        wF = total - wB;
-        if (wF === 0) break;
-        sumB += t * hist[t];
-        const mB = sumB / wB;
-        const mF = (sum - sumB) / wF;
-        const varBetween = wB * wF * (mB - mF) * (mB - mF);
-        if (varBetween > varMax) {
-          varMax = varBetween;
-          threshold = t;
-        }
-      }
-
-      for (let i = 0, j = 0; i < d.length; i += 4, j++) {
-        const val = gray[j] > threshold ? 255 : 0;
-        d[i] = val; d[i + 1] = val; d[i + 2] = val; d[i + 3] = 255;
-      }
-      ctx.putImageData(imgData, 0, 0);
-      return canvas;
-    }
-
-    function parseIdCardText(raw) {
-      const out = { citizenId: null, citizenIdValid: false, name: '', address: '' };
-      if (!raw) return out;
-
-      const idRes = findCitizenId(raw);
-      if (idRes) {
-        out.citizenId = idRes.id;
-        out.citizenIdValid = idRes.valid;
-      }
-
-      const rawLines = raw.split(/\r?\n/)
-        .map(function(l) { return l.replace(/[^ก-๙0-9a-zA-Z\s\/\.\-]/g, ' ').replace(/\s+/g, ' ').trim(); })
-        .filter(function(l) { return l.length > 2; });
-
-      const TITLE_PATTERN = /(นาย|นางสาว|นาง|น\.ส\.|เด็กชาย|เด็กหญิง|ด\.ช\.|ด\.ญ\.)\s*([ก-๙]+)\s+([ก-๙]+)/;
-      for (const line of rawLines) {
-        const match = line.match(TITLE_PATTERN);
-        if (match) {
-          out.name = (match[1] + ' ' + match[2] + ' ' + match[3]).trim();
-          break;
-        }
-      }
-
-      if (!out.name) {
-        const nameIndex = rawLines.findIndex(function(l) { return /ชื่อ|Name/i.test(l); });
-        if (nameIndex !== -1 && rawLines[nameIndex + 1]) {
-          const candidate = rawLines[nameIndex + 1].replace(/[a-zA-Z]/g, '').trim();
-          if (candidate.length > 3) out.name = candidate;
-        }
-      }
-
-      const joinedText = rawLines.join(' ');
-      const addrMatch = joinedText.match(/(?:ที่อยู่|ที่อยู|Address)?\s*(\d+[\d\/\sก-๙\.\-]+(?:หมู่ที่|หมู่|ต\.|ตำบล|อ\.|อำเภอ|จ\.|จังหวัด)[\d\sก-๙\.\-]+)/);
-      if (addrMatch && addrMatch[1]) {
-        let cleanAddr = addrMatch[1]
-          .replace(/[A-Za-z]/g, '')
-          .replace(/(วันที่|เกิด|หมดอายุ|Date|Issue|Expiry).*/, '')
-          .trim();
-        if (cleanAddr.length > 10) out.address = cleanAddr;
-      }
-
-      return out;
     }
 
     function readChunk(s, hasHigher) {
@@ -1020,11 +925,11 @@
       reader.onload = function(e) {
         const img = new Image();
         img.onload = function() {
-          const stored = resizeToDataUrl(img, 720, 0.7);
+          const stored = resizeToDataUrl(img, 1000, 0.75);
           if (type === 'card') {
             cardPhotoBase64 = stored;
             setCardPreview(stored);
-            cardOcrCanvas = preprocessForOcr(img);
+            loadedCardImgElement = img; // จำรูปต้นฉบับไว้ตัดโซน
             document.getElementById('ocrPanel').classList.remove('hidden');
             document.getElementById('ocrResultMsg').innerHTML = '';
           } else {
@@ -1042,26 +947,62 @@
       event.target.value = '';
     }
 
-    let ocrWorker = null;
-    function setOcrProgress(m) {
-      const map = {
-        'loading tesseract core': 'กำลังโหลดตัวอ่าน OCR...',
-        'initializing tesseract': 'เตรียมระบบ...',
-        'loading language traineddata': 'กำลังโหลดข้อมูลภาษาไทย (ครั้งแรกเท่านั้น)...',
-        'initializing api': 'เตรียมระบบ...',
-        'recognizing text': 'กำลังอ่านข้อความจากบัตร...'
-      };
-      const pct = Math.round((m.progress || 0) * 100);
-      document.getElementById('ocrStatus').innerText = (map[m.status] || m.status) + ' ' + pct + '%';
-      document.getElementById('ocrBar').style.width = pct + '%';
+    // ==========================================
+    // ระบบ OCR ในเครื่องแบบแยกโซน (Multi-Zone Local OCR)
+    // ==========================================
+    let ocrThaiWorker = null;
+    let ocrEngWorker = null;
+
+    async function getOcrWorkers() {
+      if (!ocrThaiWorker) {
+        document.getElementById('ocrStatus').innerText = 'กำลังเตรียมระบบภาษาไทยในเครื่อง (ครั้งแรกเท่านั้น)...';
+        ocrThaiWorker = await Tesseract.createWorker('tha', 1);
+        await ocrThaiWorker.setParameters({ preserve_interword_spaces: '1' });
+      }
+      if (!ocrEngWorker) {
+        document.getElementById('ocrStatus').innerText = 'กำลังเตรียมระบบตัวเลขอัตโนมัติ...';
+        ocrEngWorker = await Tesseract.createWorker('eng', 1);
+        await ocrEngWorker.setParameters({
+          tessedit_char_whitelist: '0123456789 ',
+          preserve_interword_spaces: '1'
+        });
+      }
+      return { tha: ocrThaiWorker, eng: ocrEngWorker };
     }
 
-    async function getOcrWorker() {
-      if (ocrWorker) return ocrWorker;
-      const w = await Tesseract.createWorker('tha+eng', 1, { logger: setOcrProgress });
-      await w.setParameters({ preserve_interword_spaces: '1' });
-      ocrWorker = w;
-      return w;
+    // ฟังก์ชันตัดภาพเฉพาะโซนของบัตรประชาชนและเร่งขาวดำ
+    function cropCardZone(img, rx, ry, rw, rh) {
+      const iw = img.naturalWidth || img.width;
+      const ih = img.naturalHeight || img.height;
+      const sx = Math.round(iw * rx);
+      const sy = Math.round(ih * ry);
+      const sw = Math.round(iw * rw);
+      const sh = Math.round(ih * rh);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(sw * 2, 400); // ขยาย 2 เท่าเพื่อให้ตัวอักษรคมชัด
+      canvas.height = Math.max(sh * 2, 100);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      
+      // เร่ง Contrast ตัดลายน้ำครุฑ
+      ctx.filter = 'contrast(170%) brightness(105%) grayscale(100%)';
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+
+      // Adaptive Binarization แปลงขาวดำสมบูรณ์
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = imgData.data;
+      let sum = 0, count = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        sum += d[i];
+        count++;
+      }
+      const avg = (sum / count) * 0.88; // จุดตัดแสง
+      for (let i = 0; i < d.length; i += 4) {
+        const v = d[i] < avg ? 0 : 255;
+        d[i] = v; d[i+1] = v; d[i+2] = v;
+      }
+      ctx.putImageData(imgData, 0, 0);
+      return canvas;
     }
 
     function setOcrField(id, val) {
@@ -1070,38 +1011,100 @@
       el.classList.add('ocr-filled');
     }
 
-    async function runCardOcr() {
-      if (!cardOcrCanvas) { showToast('กรุณาถ่ายรูปบัตรก่อน', 'warning'); return; }
-      if (typeof Tesseract === 'undefined') { showToast('โหลดตัวอ่าน OCR ไม่สำเร็จ (ต้องต่อเน็ต)', 'error'); return; }
+    async function runSmartCardOcr() {
+      if (!loadedCardImgElement) { showToast('กรุณาถ่ายรูปบัตรก่อน', 'warning'); return; }
+      if (typeof Tesseract === 'undefined') { showToast('ไม่พบไลบรารี OCR กรุณาเชื่อมต่อเน็ตครั้งแรก', 'error'); return; }
+
       const btn = document.getElementById('ocrBtn');
       const wrap = document.getElementById('ocrProgressWrap');
       const msg = document.getElementById('ocrResultMsg');
+      const bar = document.getElementById('ocrBar');
+      const statusText = document.getElementById('ocrStatus');
+
       btn.disabled = true;
       wrap.classList.remove('hidden');
       msg.innerHTML = '';
-      document.getElementById('ocrBar').style.width = '0%';
+      bar.style.width = '10%';
+
       try {
-        const worker = await getOcrWorker();
-        const res = await worker.recognize(cardOcrCanvas);
-        const p = parseIdCardText(res.data.text || '');
-        const found = [];
-        if (p.citizenId) {
+        const workers = await getOcrWorkers();
+
+        // 1. อ่านเลขบัตร 13 หลัก (ตำแหน่งบัตร: มุมขวาบน ~30% ถึง 95% ของความกว้าง, 4% ถึง 22% ของความสูง)
+        bar.style.width = '30%';
+        statusText.innerText = 'กำลังสแกนหาเลขบัตรประชาชน 13 หลัก...';
+        const cidCanvas = cropCardZone(loadedCardImgElement, 0.28, 0.04, 0.68, 0.18);
+        const cidRes = await workers.eng.recognize(cidCanvas);
+        const rawCid = (cidRes.data.text || '').replace(/\D/g, '');
+        
+        let foundCid = '';
+        if (rawCid.length >= 13) {
+          for (let i = 0; i + 13 <= rawCid.length; i++) {
+            const sub = rawCid.substr(i, 13);
+            if (isValidCid(sub)) { foundCid = sub; break; }
+          }
+          if (!foundCid) foundCid = rawCid.slice(0, 13);
+        }
+
+        // 2. อ่านชื่อ-นามสกุล (ตำแหน่งบัตร: แถวกลางค่อนไปทางขวา ~25% ถึง 85% ของความกว้าง, 20% ถึง 45% ของความสูง)
+        bar.style.width = '60%';
+        statusText.innerText = 'กำลังอ่านชื่อ-นามสกุลภาษาไทย...';
+        const nameCanvas = cropCardZone(loadedCardImgElement, 0.20, 0.19, 0.65, 0.24);
+        const nameRes = await workers.tha.recognize(nameCanvas);
+        const nameLines = (nameRes.data.text || '').split(/\r?\n/)
+          .map(function(l) { return l.replace(/[^ก-๙\s]/g, ' ').replace(/\s+/g, ' ').trim(); })
+          .filter(function(l) { return l.length > 2; });
+
+        let foundName = '';
+        const titleRe = /(นาย|นางสาว|นาง|น\.ส\.|เด็กชาย|เด็กหญิง)\s*([ก-๙]+)\s+([ก-๙]+)/;
+        for (let l of nameLines) {
+          const m = l.match(titleRe);
+          if (m) { foundName = (m[1] + ' ' + m[2] + ' ' + m[3]).trim(); break; }
+        }
+        if (!foundName && nameLines.length > 0) {
+          foundName = nameLines.find(function(l) { return l.indexOf('ชื่อ') === -1 && l.split(' ').length >= 2; }) || nameLines[0];
+        }
+
+        // 3. อ่านที่อยู่ (ตำแหน่งบัตร: โซนล่างซ้าย ~20% ถึง 80% ของความกว้าง, 55% ถึง 88% ของความสูง)
+        bar.style.width = '85%';
+        statusText.innerText = 'กำลังอ่านที่อยู่ตามบัตร...';
+        const addrCanvas = cropCardZone(loadedCardImgElement, 0.12, 0.55, 0.68, 0.32);
+        const addrRes = await workers.tha.recognize(addrCanvas);
+        const addrLines = (addrRes.data.text || '').split(/\r?\n/)
+          .map(function(l) { return l.replace(/[^0-9ก-๙\s\/\.\-]/g, ' ').replace(/\s+/g, ' ').trim(); })
+          .filter(function(l) { return l.length > 4; });
+        
+        let foundAddr = addrLines.join(' ')
+          .replace(/(วันที่|เกิด|หมดอายุ|วันออกบัตร|เจ้าพนักงาน).*/, '')
+          .replace(/^[^0-9]*ที่อยู่\s*/, '')
+          .trim();
+
+        bar.style.width = '100%';
+        const successList = [];
+
+        if (foundCid) {
           const el = document.getElementById('citizenId');
-          el.value = formatCid(p.citizenId);
+          el.value = formatCid(foundCid);
           el.classList.add('ocr-filled');
           await onCitizenIdInput(el);
-          found.push('เลขบัตร ' + (p.citizenIdValid ? '✓ ผ่านการตรวจสอบ' : '⚠ ตัวเลขอาจผิด'));
+          successList.push('เลขบัตร ' + (isValidCid(foundCid) ? '✓ ผ่าน' : '⚠ มีโอกาสผิด'));
         }
-        if (p.name) { setOcrField('customerName', p.name); found.push('ชื่อ'); }
-        if (p.address) { setOcrField('customerAddress', p.address); found.push('ที่อยู่'); }
-        if (found.length === 0) {
-          msg.innerHTML = '<span class="text-red-600">อ่านข้อมูลไม่ได้ แนะนำวางบัตรแนวราบ แสงสว่างสม่ำเสมอ หรือกรอกด้วยตนเอง</span>';
+        if (foundName) {
+          setOcrField('customerName', foundName);
+          successList.push('ชื่อ');
+        }
+        if (foundAddr) {
+          setOcrField('customerAddress', foundAddr);
+          successList.push('ที่อยู่');
+        }
+
+        if (successList.length > 0) {
+          msg.innerHTML = '<span class="text-emerald-700 font-bold">สแกนสำเร็จ: ' + esc(successList.join(' • ')) + '</span> <span class="text-amber-600">— ตรวจทานช่องสีเหลืองก่อนบันทึก</span>';
         } else {
-          msg.innerHTML = '<span class="text-emerald-700 font-bold">อ่านได้: ' + esc(found.join(' • ')) + '</span> <span class="text-amber-600">— ตรวจทานช่องสีเหลืองก่อนบันทึก</span>';
+          msg.innerHTML = '<span class="text-red-600">อ่านไม่ชัดเจน กรุณาวางบัตรให้ตรง ไม่เอียง และไม่มีแสงสะท้อนจ้า</span>';
         }
       } catch (e) {
         console.error(e);
-        msg.innerHTML = '<span class="text-red-600">OCR ผิดพลาด: ' + esc(e.message || e) + '</span>';
+        msg.innerHTML = '<span class="text-red-600">สแกนขัดข้อง: ' + esc(e.message || e) + '</span>';
       } finally {
         btn.disabled = false;
         wrap.classList.add('hidden');
@@ -1145,11 +1148,33 @@
       showToast('พบข้อมูลลูกค้าเดิม');
     }
 
+    function onFormulaSelectChange(rowId, sel) {
+      const customWrap = document.getElementById('customFormulaWrap_' + rowId);
+      const customInp = document.getElementById('customFormulaInput_' + rowId);
+      if (!customWrap || !customInp) return;
+      if (sel.value === '__CUSTOM__') {
+        customWrap.classList.remove('hidden');
+        customInp.focus();
+      } else {
+        customWrap.classList.add('hidden');
+        customInp.value = '';
+      }
+    }
+
+    function getRowFormulaValue(row) {
+      const sel = row.querySelector('.formula-select');
+      const customInp = row.querySelector('.formula-custom-input');
+      if (!sel) return '';
+      if (sel.value === '__CUSTOM__') return (customInp ? customInp.value.trim() : '');
+      return sel.value.trim();
+    }
+
     function addFertilizerRow() {
       const container = document.getElementById('fertilizerItemsList');
       const rowId = 'row_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4);
-      let optionsHtml = '';
+      let optionsHtml = '<option value="">-- เลือกสูตรปุ๋ย --</option>';
       COMMON_FORMULAS.forEach(function(f) { optionsHtml += '<option value="' + esc(f) + '">' + esc(f) + '</option>'; });
+      optionsHtml += '<option value="__CUSTOM__">+ พิมพ์สูตรปุ๋ยเอง...</option>';
 
       const rowHtml =
         '<div id="' + rowId + '" class="fertilizer-item-row bg-slate-50 border border-slate-200 rounded-xl p-3 relative space-y-2">' +
@@ -1160,10 +1185,15 @@
             '</button>' +
           '</div>' +
           '<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">' +
-            '<div>' +
-              '<input type="text" list="formulaList_' + rowId + '" placeholder="เลือกหรือพิมพ์สูตร..."' +
-                ' class="formula-input w-full px-2.5 py-1.5 text-xs border rounded-lg bg-white border-slate-300 focus:outline-none focus:ring-1 focus:ring-emerald-500">' +
-              '<datalist id="formulaList_' + rowId + '">' + optionsHtml + '</datalist>' +
+            '<div class="space-y-1.5">' +
+              '<select onchange="onFormulaSelectChange(\'' + rowId + '\', this)"' +
+                ' class="formula-select w-full px-2.5 py-1.5 text-xs border rounded-lg bg-white border-slate-300 focus:outline-none focus:ring-1 focus:ring-emerald-500 font-medium">' +
+                optionsHtml +
+              '</select>' +
+              '<div id="customFormulaWrap_' + rowId + '" class="hidden">' +
+                '<input id="customFormulaInput_' + rowId + '" type="text" placeholder="พิมพ์ชื่อหรือสูตรปุ๋ย..."' +
+                  ' class="formula-custom-input w-full px-2.5 py-1.5 text-xs border rounded-lg bg-white border-amber-400 focus:outline-none focus:ring-1 focus:ring-emerald-500">' +
+              '</div>' +
             '</div>' +
             '<div class="grid grid-cols-2 gap-2">' +
               '<div>' +
@@ -1269,7 +1299,7 @@
       const items = [];
       let missingPrice = false;
       document.querySelectorAll('.fertilizer-item-row').forEach(function(row) {
-        const formula = row.querySelector('.formula-input').value.trim();
+        const formula = getRowFormulaValue(row);
         const bags = parseFloat(row.querySelector('.bags-input').value) || 0;
         const price = parseFloat(row.querySelector('.price-input').value) || 0;
         if (formula && bags > 0) {
@@ -1415,7 +1445,24 @@
         if (resetAfter) resetForm();
       };
       window.addEventListener('afterprint', done);
-      setTimeout(function() { window.print(); done(); }, 350);
+      setTimeout(function() {
+        try { window.print(); } catch (e) { console.error(e); }
+        setTimeout(function() {
+          if (!finished && !document.hidden) {
+            if (!document.getElementById('iosPrintCloseBar')) {
+              const bar = document.createElement('div');
+              bar.id = 'iosPrintCloseBar';
+              bar.className = 'no-print fixed bottom-4 inset-x-4 z-50 bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl flex items-center justify-between text-xs';
+              bar.innerHTML = '<span>หากหน้าพิมพ์ไม่เปิด ให้กดปุ่มแชร์/พิมพ์ของเบราว์เซอร์</span><button type="button" id="iosClosePrintBtn" class="bg-emerald-600 text-white px-3 py-1.5 rounded-xl font-bold ml-2">เสร็จสิ้น</button>';
+              document.body.appendChild(bar);
+              document.getElementById('iosClosePrintBtn').onclick = function() {
+                bar.remove();
+                done();
+              };
+            }
+          }
+        }, 1200);
+      }, 300);
     }
 
     function resetForm() {
@@ -1429,7 +1476,7 @@
 
       cardPhotoBase64 = null;
       pickupPhotoBase64 = null;
-      cardOcrCanvas = null;
+      loadedCardImgElement = null;
       document.getElementById('ocrPanel').classList.add('hidden');
       document.getElementById('ocrResultMsg').innerHTML = '';
       document.getElementById('cardImagePreview').classList.add('hidden');
