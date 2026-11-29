@@ -52,6 +52,8 @@
         padding: 6mm 10mm !important;
         background: #ffffff !important;
         color: #000000 !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
       }
       #printArea * {
         visibility: visible !important;
@@ -134,11 +136,7 @@
           </div>
         </div>
 
-        <div>
-          <label class="block text-xs font-semibold text-slate-600 mb-1">ที่อยู่ / พื้นที่ทำกิน</label>
-          <input type="text" id="customerAddress" placeholder="บ้านเลขที่ หมู่ที่ ตำบล อำเภอ จังหวัด"
-            class="w-full px-3 py-2 text-sm border rounded-xl border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-slate-50">
-        </div>
+        <input type="hidden" id="customerAddress" value="">
       </div>
 
       <!-- 2. ถ่ายรูปบัตร และ รูปรับของ -->
@@ -183,7 +181,7 @@
           <button type="button" id="ocrBtn" onclick="runSmartCardOcr()"
             class="w-full py-2.5 bg-blue-600 hover:bg-blue-700 active:scale-[0.99] disabled:opacity-60 text-white font-bold rounded-xl shadow flex items-center justify-center gap-2 text-sm">
             <i class="fa-solid fa-wand-magic-sparkles"></i>
-            <span>สแกนบัตรอัตโนมัติ (ระบบแยกโซนในเครื่อง)</span>
+            <span>สแกนเลขบัตรประชาชนอัตโนมัติ (13 หลัก)</span>
           </button>
           <div id="ocrProgressWrap" class="hidden">
             <div id="ocrStatus" class="text-[11px] text-slate-600 mb-1">กำลังเตรียมระบบ...</div>
@@ -948,67 +946,235 @@
     }
 
     // ==========================================
-    // ระบบ OCR ในเครื่องแบบแยกโซน (Multi-Zone Local OCR)
+    // ระบบ OCR สแกนเลขบัตรประชาชน 13 หลัก (รองรับภาพเอียงด้วย Deskew + Multi-Pass)
     // ==========================================
-    let ocrThaiWorker = null;
     let ocrEngWorker = null;
 
-    async function getOcrWorkers() {
-      if (!ocrThaiWorker) {
-        document.getElementById('ocrStatus').innerText = 'กำลังเตรียมระบบภาษาไทยในเครื่อง (ครั้งแรกเท่านั้น)...';
-        ocrThaiWorker = await Tesseract.createWorker('tha', 1);
-        await ocrThaiWorker.setParameters({ preserve_interword_spaces: '1' });
-      }
+    async function getOcrWorker() {
       if (!ocrEngWorker) {
-        document.getElementById('ocrStatus').innerText = 'กำลังเตรียมระบบตัวเลขอัตโนมัติ...';
-        ocrEngWorker = await Tesseract.createWorker('eng', 1);
+        document.getElementById('ocrStatus').innerText = 'กำลังเตรียมระบบสแกนตัวเลข (ครั้งแรกเท่านั้น)...';
+        ocrEngWorker = await Tesseract.createWorker('eng', 1, {
+          cacheMethod: 'write'
+        });
         await ocrEngWorker.setParameters({
-          tessedit_char_whitelist: '0123456789 ',
-          preserve_interword_spaces: '1'
+          tessedit_char_whitelist: '0123456789 -',
+          preserve_interword_spaces: '1',
+          tessedit_pageseg_mode: '7'   // PSM 7 = single line ดีสำหรับเลขบัตร
         });
       }
-      return { tha: ocrThaiWorker, eng: ocrEngWorker };
+      return ocrEngWorker;
     }
 
-    // ฟังก์ชันตัดภาพเฉพาะโซนของบัตรประชาชนและเร่งขาวดำ
-    function cropCardZone(img, rx, ry, rw, rh) {
-      const iw = img.naturalWidth || img.width;
-      const ih = img.naturalHeight || img.height;
-      const sx = Math.round(iw * rx);
-      const sy = Math.round(ih * ry);
-      const sw = Math.round(iw * rw);
-      const sh = Math.round(ih * rh);
+    // หมุน Canvas ตามองศาที่กำหนด (พื้นหลังสีขาวเพื่อไม่ให้ขอบดำรบกวน OCR)
+    function rotateToCanvas(source, angleDeg) {
+      const sw = source.naturalWidth || source.width;
+      const sh = source.naturalHeight || source.height;
+      const rad = angleDeg * Math.PI / 180;
+      const cos = Math.abs(Math.cos(rad));
+      const sin = Math.abs(Math.sin(rad));
+      const dw = Math.round(sw * cos + sh * sin);
+      const dh = Math.round(sw * sin + sh * cos);
 
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(sw * 2, 400); // ขยาย 2 เท่าเพื่อให้ตัวอักษรคมชัด
-      canvas.height = Math.max(sh * 2, 100);
+      canvas.width = dw;
+      canvas.height = dh;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      
-      // เร่ง Contrast ตัดลายน้ำครุฑ
-      ctx.filter = 'contrast(170%) brightness(105%) grayscale(100%)';
-      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, dw, dh);
+      ctx.translate(dw / 2, dh / 2);
+      ctx.rotate(rad);
+      ctx.drawImage(source, -sw / 2, -sh / 2);
+      return canvas;
+    }
 
-      // Adaptive Binarization แปลงขาวดำสมบูรณ์
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    // หลักการ OCR Deskew: หาองศาที่เอียงด้วย Horizontal Projection Profile Variance
+    // (เมื่อบรรทัดข้อความขนานแนวนอน ค่าความแปรปรวนของความหนาแน่นพิกเซลตามแนวแกน Y จะสูงสุด)
+    function detectSkewAngle(source) {
+      const sw = source.naturalWidth || source.width;
+      const sh = source.naturalHeight || source.height;
+      const maxDim = 320;
+      const scale = Math.min(1, maxDim / Math.max(sw, sh));
+      const w = Math.max(40, Math.round(sw * scale));
+      const h = Math.max(40, Math.round(sh * scale));
+
+      const tmp = document.createElement('canvas');
+      tmp.width = w;
+      tmp.height = h;
+      const ctx = tmp.getContext('2d', { willReadFrequently: true });
+      ctx.filter = 'grayscale(100%) contrast(150%)';
+      ctx.drawImage(source, 0, 0, w, h);
+
+      const d = ctx.getImageData(0, 0, w, h).data;
+      // สร้างแผนที่ขอบข้อความ (Vertical & Local contrast) เพื่อตัดลายน้ำ/สีพื้นบัตรออก
+      const ptsX = [];
+      const ptsY = [];
+      for (let y = 1; y < h - 1; y += 2) {
+        for (let x = 1; x < w - 1; x += 2) {
+          const idx = (y * w + x) * 4;
+          const lum = d[idx];
+          const lumUp = d[((y - 1) * w + x) * 4];
+          const lumLeft = d[(y * w + (x - 1)) * 4];
+          const edge = Math.abs(lum - lumUp) + Math.abs(lum - lumLeft);
+          if (edge > 45 && lum < 170) {
+            ptsX.push(x - w / 2);
+            ptsY.push(y - h / 2);
+          }
+        }
+      }
+
+      if (ptsX.length < 30) return 0;
+
+      function scoreAngle(deg) {
+        const rad = deg * Math.PI / 180;
+        const sin = Math.sin(rad);
+        const cos = Math.cos(rad);
+        const offset = h;
+        const bins = new Int32Array(h * 2 + 4);
+        for (let i = 0; i < ptsX.length; i++) {
+          const ry = Math.round(-ptsX[i] * sin + ptsY[i] * cos + offset);
+          if (ry >= 0 && ry < bins.length) bins[ry]++;
+        }
+        let variance = 0;
+        for (let i = 0; i < bins.length; i++) {
+          variance += bins[i] * bins[i];
+        }
+        return variance;
+      }
+
+      // ค้นหาหยาบ -18° ถึง +18° ทีละ 2°
+      let bestDeg = 0;
+      let bestScore = -1;
+      for (let deg = -18; deg <= 18; deg += 2) {
+        const s = scoreAngle(deg);
+        if (s > bestScore) { bestScore = s; bestDeg = deg; }
+      }
+      // ค้นหาละเอียดรอบมุมที่ดีที่สุด ทีละ 0.5°
+      const coarseBest = bestDeg;
+      for (let deg = coarseBest - 1.5; deg <= coarseBest + 1.5; deg += 0.5) {
+        const s = scoreAngle(deg);
+        if (s > bestScore) { bestScore = s; bestDeg = deg; }
+      }
+
+      // ถ้ามุมหมุนทำให้ข้อความตรงต้องหมุนกลับ -bestDeg
+      return -bestDeg;
+    }
+
+    // ปรับภาพให้ตรงอัตโนมัติ (Auto-Deskew)
+    function deskewSource(img) {
+      const correctionDeg = detectSkewAngle(img);
+      if (Math.abs(correctionDeg) < 1) {
+        return { canvas: img, angle: 0 };
+      }
+      return { canvas: rotateToCanvas(img, correctionDeg), angle: correctionDeg };
+    }
+
+    // ตัดภาพเฉพาะโซน + Adaptive Thresholding (ทนแสงเงาไม่สม่ำเสมอเวลาถ่ายเอียง)
+    function cropCardZone(source, rx, ry, rw, rh) {
+      const iw = source.naturalWidth || source.width;
+      const ih = source.naturalHeight || source.height;
+      const sx = Math.max(0, Math.round(iw * rx));
+      const sy = Math.max(0, Math.round(ih * ry));
+      const sw = Math.min(iw - sx, Math.round(iw * rw));
+      const sh = Math.min(ih - sy, Math.round(ih * rh));
+
+      const scaleFactor = iw < 900 ? 3 : 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(sw * scaleFactor, 600);
+      canvas.height = Math.max(sh * scaleFactor, 150);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+      ctx.filter = 'contrast(175%) brightness(108%) grayscale(100%)';
+      ctx.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+
+      // Adaptive Mean Thresholding ด้วย Integral Image (ทนเงาเอียง/แสงจ้าเฉพาะจุด)
+      const w = canvas.width;
+      const h = canvas.height;
+      const imgData = ctx.getImageData(0, 0, w, h);
       const d = imgData.data;
-      let sum = 0, count = 0;
-      for (let i = 0; i < d.length; i += 4) {
-        sum += d[i];
-        count++;
+
+      const integral = new Float64Array(w * h);
+      for (let y = 0; y < h; y++) {
+        let rowSum = 0;
+        for (let x = 0; x < w; x++) {
+          rowSum += d[(y * w + x) * 4];
+          integral[y * w + x] = rowSum + (y > 0 ? integral[(y - 1) * w + x] : 0);
+        }
       }
-      const avg = (sum / count) * 0.88; // จุดตัดแสง
-      for (let i = 0; i < d.length; i += 4) {
-        const v = d[i] < avg ? 0 : 255;
-        d[i] = v; d[i+1] = v; d[i+2] = v;
+
+      let blockSize = Math.max(15, Math.round(Math.min(w, h) / 6));
+      if (blockSize % 2 === 0) blockSize++;
+      const half = Math.floor(blockSize / 2);
+      const C = 12;
+
+      for (let y = 0; y < h; y++) {
+        const y1 = Math.max(0, y - half);
+        const y2 = Math.min(h - 1, y + half);
+        for (let x = 0; x < w; x++) {
+          const x1 = Math.max(0, x - half);
+          const x2 = Math.min(w - 1, x + half);
+          const area = (x2 - x1 + 1) * (y2 - y1 + 1);
+          const sum = integral[y2 * w + x2]
+            - (x1 > 0 ? integral[y2 * w + (x1 - 1)] : 0)
+            - (y1 > 0 ? integral[(y1 - 1) * w + x2] : 0)
+            + (x1 > 0 && y1 > 0 ? integral[(y1 - 1) * w + (x1 - 1)] : 0);
+          const idx = (y * w + x) * 4;
+          const v = d[idx] < (sum / area - C) ? 0 : 255;
+          d[idx] = v; d[idx + 1] = v; d[idx + 2] = v;
+        }
       }
+
       ctx.putImageData(imgData, 0, 0);
       return canvas;
     }
 
-    function setOcrField(id, val) {
-      const el = document.getElementById(id);
-      el.value = val;
-      el.classList.add('ocr-filled');
+    function extractValidCid(text) {
+      if (!text) return '';
+      // 1. ค้นหารูปแบบเลขบัตรที่มีเว้นวรรคหรือขีดคั่น (1-4-5-2-1) ก่อน
+      const patternRe = /\b\d[\s-]?\d{4}[\s-]?\d{5}[\s-]?\d{2}[\s-]?\d\b/g;
+      const matches = text.match(patternRe) || [];
+      for (let i = 0; i < matches.length; i++) {
+        const clean = matches[i].replace(/\D/g, '');
+        if (clean.length === 13 && isValidCid(clean)) return clean;
+      }
+
+      // 2. กวาดตัวเลขทั้งหมดแล้วตรวจ checksum 13 หลัก
+      const digits = text.replace(/\D/g, '');
+      if (digits.length < 13) return '';
+      for (let i = 0; i + 13 <= digits.length; i++) {
+        const sub = digits.substr(i, 13);
+        if (isValidCid(sub)) return sub;
+      }
+      return digits.slice(0, 13);
+    }
+
+    async function scanCardForCid(worker, sourceCanvas, bar, statusText) {
+      // Pass 1: โซนเลขบัตรมาตรฐาน (มุมขวาบน) PSM 7
+      await worker.setParameters({ tessedit_pageseg_mode: '7' });
+      const cidCanvas = cropCardZone(sourceCanvas, 0.25, 0.03, 0.72, 0.20);
+      const cidRes = await worker.recognize(cidCanvas);
+      let foundCid = extractValidCid(cidRes.data.text);
+      if (foundCid && isValidCid(foundCid)) return foundCid;
+
+      // Pass 2: ขยายโซนด้านบน (เผื่อบัตรเลื่อนหรือถ่ายติดขอบ) PSM 6
+      bar.style.width = '65%';
+      statusText.innerText = 'กำลังตรวจสอบซ้ำในโซนที่กว้างขึ้น...';
+      await worker.setParameters({ tessedit_pageseg_mode: '6' });
+      const wideCanvas = cropCardZone(sourceCanvas, 0.10, 0.00, 0.88, 0.34);
+      const wideRes = await worker.recognize(wideCanvas);
+      const wideCid = extractValidCid(wideRes.data.text);
+      if (wideCid && isValidCid(wideCid)) return wideCid;
+      if (!foundCid && wideCid) foundCid = wideCid;
+
+      // Pass 3: สแกนครึ่งบนของภาพทั้งหมดแบบ Sparse Text (PSM 11) เผื่อบัตรเล็กหรือไม่อยู่ชิดขอบ
+      bar.style.width = '80%';
+      statusText.innerText = 'กำลังค้นหาเลขบัตรทั่วทั้งภาพ...';
+      await worker.setParameters({ tessedit_pageseg_mode: '11' });
+      const sparseCanvas = cropCardZone(sourceCanvas, 0.0, 0.0, 1.0, 0.60);
+      const sparseRes = await worker.recognize(sparseCanvas);
+      const sparseCid = extractValidCid(sparseRes.data.text);
+      if (sparseCid && isValidCid(sparseCid)) return sparseCid;
+
+      return foundCid || sparseCid || '';
     }
 
     async function runSmartCardOcr() {
@@ -1027,80 +1193,49 @@
       bar.style.width = '10%';
 
       try {
-        const workers = await getOcrWorkers();
+        const worker = await getOcrWorker();
 
-        // 1. อ่านเลขบัตร 13 หลัก (ตำแหน่งบัตร: มุมขวาบน ~30% ถึง 95% ของความกว้าง, 4% ถึง 22% ของความสูง)
-        bar.style.width = '30%';
+        // ขั้นตอน 1: ปรับภาพเอียงอัตโนมัติ (Deskew)
+        bar.style.width = '25%';
+        statusText.innerText = 'กำลังปรับระนาบภาพที่เอียงให้ตรงอัตโนมัติ...';
+        const deskewed = deskewSource(loadedCardImgElement);
+
+        // ขั้นตอน 2: สแกน Multi-Pass บนภาพที่ปรับตรงแล้ว
+        bar.style.width = '45%';
         statusText.innerText = 'กำลังสแกนหาเลขบัตรประชาชน 13 หลัก...';
-        const cidCanvas = cropCardZone(loadedCardImgElement, 0.28, 0.04, 0.68, 0.18);
-        const cidRes = await workers.eng.recognize(cidCanvas);
-        const rawCid = (cidRes.data.text || '').replace(/\D/g, '');
-        
-        let foundCid = '';
-        if (rawCid.length >= 13) {
-          for (let i = 0; i + 13 <= rawCid.length; i++) {
-            const sub = rawCid.substr(i, 13);
-            if (isValidCid(sub)) { foundCid = sub; break; }
+        let foundCid = await scanCardForCid(worker, deskewed.canvas, bar, statusText);
+
+        // ขั้นตอน 3: หากถ่ายบัตรแนวตั้ง (สูง > กว้าง) หรือยังอ่านไม่ผ่าน ให้ลองหมุน ±90° แล้ว Deskew ซ้ำ
+        const iw = loadedCardImgElement.naturalWidth || loadedCardImgElement.width;
+        const ih = loadedCardImgElement.naturalHeight || loadedCardImgElement.height;
+        if ((!foundCid || !isValidCid(foundCid)) && ih >= iw * 0.95) {
+          bar.style.width = '90%';
+          statusText.innerText = 'กำลังลองหมุนภาพแนวตั้งเพื่อค้นหาเลขบัตร...';
+          for (const rotDeg of [-90, 90]) {
+            const rotCanvas = rotateToCanvas(loadedCardImgElement, rotDeg);
+            const rotDeskewed = deskewSource(rotCanvas);
+            const rotCid = await scanCardForCid(worker, rotDeskewed.canvas, bar, statusText);
+            if (rotCid && isValidCid(rotCid)) {
+              foundCid = rotCid;
+              break;
+            }
+            if (!foundCid && rotCid) foundCid = rotCid;
           }
-          if (!foundCid) foundCid = rawCid.slice(0, 13);
         }
 
-        // 2. อ่านชื่อ-นามสกุล (ตำแหน่งบัตร: แถวกลางค่อนไปทางขวา ~25% ถึง 85% ของความกว้าง, 20% ถึง 45% ของความสูง)
-        bar.style.width = '60%';
-        statusText.innerText = 'กำลังอ่านชื่อ-นามสกุลภาษาไทย...';
-        const nameCanvas = cropCardZone(loadedCardImgElement, 0.20, 0.19, 0.65, 0.24);
-        const nameRes = await workers.tha.recognize(nameCanvas);
-        const nameLines = (nameRes.data.text || '').split(/\r?\n/)
-          .map(function(l) { return l.replace(/[^ก-๙\s]/g, ' ').replace(/\s+/g, ' ').trim(); })
-          .filter(function(l) { return l.length > 2; });
-
-        let foundName = '';
-        const titleRe = /(นาย|นางสาว|นาง|น\.ส\.|เด็กชาย|เด็กหญิง)\s*([ก-๙]+)\s+([ก-๙]+)/;
-        for (let l of nameLines) {
-          const m = l.match(titleRe);
-          if (m) { foundName = (m[1] + ' ' + m[2] + ' ' + m[3]).trim(); break; }
-        }
-        if (!foundName && nameLines.length > 0) {
-          foundName = nameLines.find(function(l) { return l.indexOf('ชื่อ') === -1 && l.split(' ').length >= 2; }) || nameLines[0];
-        }
-
-        // 3. อ่านที่อยู่ (ตำแหน่งบัตร: โซนล่างซ้าย ~20% ถึง 80% ของความกว้าง, 55% ถึง 88% ของความสูง)
-        bar.style.width = '85%';
-        statusText.innerText = 'กำลังอ่านที่อยู่ตามบัตร...';
-        const addrCanvas = cropCardZone(loadedCardImgElement, 0.12, 0.55, 0.68, 0.32);
-        const addrRes = await workers.tha.recognize(addrCanvas);
-        const addrLines = (addrRes.data.text || '').split(/\r?\n/)
-          .map(function(l) { return l.replace(/[^0-9ก-๙\s\/\.\-]/g, ' ').replace(/\s+/g, ' ').trim(); })
-          .filter(function(l) { return l.length > 4; });
-        
-        let foundAddr = addrLines.join(' ')
-          .replace(/(วันที่|เกิด|หมดอายุ|วันออกบัตร|เจ้าพนักงาน).*/, '')
-          .replace(/^[^0-9]*ที่อยู่\s*/, '')
-          .trim();
-
+        await worker.setParameters({ tessedit_pageseg_mode: '7' });
         bar.style.width = '100%';
-        const successList = [];
 
         if (foundCid) {
           const el = document.getElementById('citizenId');
           el.value = formatCid(foundCid);
           el.classList.add('ocr-filled');
           await onCitizenIdInput(el);
-          successList.push('เลขบัตร ' + (isValidCid(foundCid) ? '✓ ผ่าน' : '⚠ มีโอกาสผิด'));
-        }
-        if (foundName) {
-          setOcrField('customerName', foundName);
-          successList.push('ชื่อ');
-        }
-        if (foundAddr) {
-          setOcrField('customerAddress', foundAddr);
-          successList.push('ที่อยู่');
-        }
-
-        if (successList.length > 0) {
-          msg.innerHTML = '<span class="text-emerald-700 font-bold">สแกนสำเร็จ: ' + esc(successList.join(' • ')) + '</span> <span class="text-amber-600">— ตรวจทานช่องสีเหลืองก่อนบันทึก</span>';
+          const valid = isValidCid(foundCid);
+          const skewNote = Math.abs(deskewed.angle) >= 1 ? ' • ปรับเอียง ' + deskewed.angle.toFixed(1) + '°' : '';
+          msg.innerHTML = '<span class="text-emerald-700 font-bold">สแกนเลขบัตรสำเร็จ (' + (valid ? '✓ ผ่าน' : '⚠ กรุณาตรวจทานตัวเลข') + esc(skewNote) + ')</span> <span class="text-amber-600">— ชื่อ-นามสกุลและเบอร์โทรกรอกเพิ่มเติมได้ด้านบน</span>';
         } else {
-          msg.innerHTML = '<span class="text-red-600">อ่านไม่ชัดเจน กรุณาวางบัตรให้ตรง ไม่เอียง และไม่มีแสงสะท้อนจ้า</span>';
+          msg.innerHTML = '<span class="text-red-600">อ่านเลขบัตรไม่ชัดเจน กรุณาขยับกล้องให้เห็นเลข 13 หลักชัดขึ้นและไม่มีแสงสะท้อนจ้า</span>';
         }
       } catch (e) {
         console.error(e);
@@ -1391,7 +1526,9 @@
           '<div class="space-y-1 mb-2">' +
             '<p>สัญญานี้ทำขึ้นระหว่าง <b>' + esc(shop.name) + '</b> (ซึ่งต่อไปนี้เรียกว่า "ผู้ขาย") ฝ่ายหนึ่ง กับ ' +
               '<b>' + esc(contract.customer.name) + '</b> เลขประจำตัวประชาชน <b>' + esc(formatCid(contract.customer.citizenId)) + '</b> ' +
-              'โทรศัพท์ <b>' + esc(contract.customer.phone || '-') + '</b> อยู่บ้านเลขที่ <b>' + esc(contract.customer.address || '-') + '</b> (ซึ่งต่อไปนี้เรียกว่า "ผู้ซื้อ") อีกฝ่ายหนึ่ง</p>' +
+              'โทรศัพท์ <b>' + esc(contract.customer.phone || '-') + '</b>' +
+              (contract.customer.address ? ' อยู่บ้านเลขที่ <b>' + esc(contract.customer.address) + '</b>' : '') +
+              ' (ซึ่งต่อไปนี้เรียกว่า "ผู้ซื้อ") อีกฝ่ายหนึ่ง</p>' +
             '<p>โดยผู้ซื้อได้ตกลงซื้อปุ๋ยเคมี/ปุ๋ยอินทรีย์เป็นเงินเชื่อจากผู้ขาย และได้รับมอบสินค้าถูกต้องครบถ้วนตามรายการดังต่อไปนี้ไปแล้วในวันทำสัญญา:</p>' +
           '</div>' +
           '<table class="w-full border-collapse border border-black text-xs mb-3">' +
@@ -1441,6 +1578,8 @@
         if (finished) return;
         finished = true;
         window.removeEventListener('afterprint', done);
+        const iosBar = document.getElementById('iosPrintCloseBar');
+        if (iosBar) iosBar.remove();
         printContainer.classList.add('hidden');
         if (resetAfter) resetForm();
       };
