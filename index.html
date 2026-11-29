@@ -1824,7 +1824,7 @@
     function buildContractPrintHtml(contract) {
       const createDate = new Date(contract.createdAt);
       const dueDate = parseDateStr(contract.dueDate);
-      const shop = contract.shop || shopSettings;
+      const shop = (shopSettings && shopSettings.name) ? shopSettings : (contract.shop || shopSettings);
 
       let itemsRows = '';
       contract.items.forEach(function(it, idx) {
@@ -1900,7 +1900,7 @@
           '</div>' +
           '<div class="grid grid-cols-3 gap-2 text-center text-xs pt-2">' +
             '<div><p class="mb-8">ลงชื่อ..........................................................</p><p class="font-bold">(' + esc(contract.customer.name) + ')</p><p class="text-[11px] text-gray-600">ผู้ซื้อ / ผู้รับสภาพหนี้</p></div>' +
-            '<div><p class="mb-8">ลงชื่อ..........................................................</p><p class="font-bold">(' + esc(shop.name) + ')</p><p class="text-[11px] text-gray-600">ผู้ขาย / ผู้ส่งมอบ</p></div>' +
+            '<div><p class="mb-8">ลงชื่อ..........................................................</p><p class="font-bold">(มยุรี วงษ์จักษุ)</p><p class="text-[11px] text-gray-600">ผู้ขาย / ผู้ส่งมอบ</p></div>' +
             '<div><p class="mb-8">ลงชื่อ..........................................................</p><p class="font-bold">(..........................................................)</p><p class="text-[11px] text-gray-600">พยาน</p></div>' +
           '</div>' +
         '</div>'
